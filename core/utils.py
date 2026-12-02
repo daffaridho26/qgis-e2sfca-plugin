@@ -1,652 +1,423 @@
-"""
-utils.py
----------
-Input validation and conversion of geometries to points.
-"""
+# -*- coding: utf-8 -*-
+"""Validasi input, penyiapan data, dan penulisan hasil E2SFCA."""
 
-# Representative point methods for polygons
-POINT_ON_SURFACE = "pointOnSurface"   # default: always inside the polygon
-CENTROID = "centroid"                 # geometric center, may fall outside the polygon
-
-
-class InputError(Exception):
-    """Input data error that must be fixed by the user."""
-
-
-#Awal disini
-import csv
 import math
 import os
-import re
-import shutil
-import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
+
 from qgis.PyQt.QtCore import QVariant
+from qgis.PyQt.QtGui import QColor
 from qgis.core import (
-    Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsCsException,
-    QgsFeature, QgsField, QgsFields, QgsGeometry, QgsMessageLog, QgsPointXY,
-    QgsProcessingUtils, QgsProject, QgsUnitTypes, QgsVectorFileWriter,
-    QgsVectorLayer, QgsWkbTypes,
+    NULL,
+    QgsClassificationQuantile,
+    QgsFeature,
+    QgsField,
+    QgsFields,
+    QgsGradientColorRamp,
+    QgsGraduatedSymbolRenderer,
+    QgsMemoryProviderUtils,
+    QgsPointXY,
+    QgsProcessingUtils,
+    QgsProject,
+    QgsProviderRegistry,
+    QgsSymbol,
+    QgsUnitTypes,
+    QgsVectorFileWriter,
+    QgsVectorLayer,
+    QgsWkbTypes,
 )
 
-LOG_TAG = "E2SFCA"
+POINT_ON_SURFACE = "point_on_surface"
+SCORE_FIELD = "SAI_E2SFCA"  
+SCALED_FIELD = "SAI_10000"  # SAI dikalikan dengan 10000
+COUNT_FIELD = "N_FC"
+_RESULT_FIELDS = (SCORE_FIELD, SCALED_FIELD, COUNT_FIELD)
+_STYLE_CLASSES = 5
+RESULT_LAYER_NAME = "E2SFCA_result"
 
-# Representative point methods for polygons
-POINT_ON_SURFACE = "pointOnSurface"   # default: always inside the polygon
-CENTROID = "centroid"                 # geometric center, may fall outside the polygon
-
-DRIVER_GPKG = "GPKG"
-DRIVER_SHP = "ESRI Shapefile"
-
-# Shapefiles cannot reliably store NULL, so empty results use these codes
-SHP_NULL_CODES = {
-    "SAI_E2SFCA": -9999.0,   # population 0: not assessed
-    "A_SCL": -9999.0,
-    "A_CLS": 0,              # not classified (valid classes start at 1)
-    "UNDERSRV": -1,          # not assessed
-}
-
-SHP_SIDECARS = (".shp", ".shx", ".dbf", ".prj", ".cpg", ".qpj", ".qix",
-                ".sbn", ".sbx")
+_DRIVERS = {".gpkg": "GPKG", ".shp": "ESRI Shapefile"}
+_POINT_POLYGON = (QgsWkbTypes.PointGeometry, QgsWkbTypes.PolygonGeometry)
 
 
 class InputError(Exception):
-    """Input data error that must be fixed by the user."""
+    """Kesalahan input yang pesannya ditampilkan kepada pengguna."""
 
 
-class CanceledError(Exception):
-    """Raised internally when the user cancels the process."""
-
-
-# ======================================================================
-# MESSAGES & PROGRESS
-# ======================================================================
-def log_info(text):
-    QgsMessageLog.logMessage(str(text), LOG_TAG, Qgis.Info)
-
-
-def add_warning(warnings, text):
-    """Collect a warning for the dialog and write it to the QGIS log."""
-    warnings.append(text)
-    QgsMessageLog.logMessage(str(text), LOG_TAG, Qgis.Warning)
-
-
-class ProgressRange:
-    """Map a 0..1 fraction of one stage onto a part of the progress bar."""
-
-    def __init__(self, feedback, start, end):
-        self.feedback = feedback
-        self.start = float(start)
-        self.end = float(end)
-
-    def check(self):
-        if self.feedback is not None and self.feedback.isCanceled():
-            raise CanceledError()
-
-    def update(self, fraction):
-        """Report progress, then stop if the user has canceled. Emitting the
-        progress also lets the dialog process its pending UI events."""
-        if self.feedback is not None:
-            fraction = min(max(float(fraction), 0.0), 1.0)
-            self.feedback.setProgress(
-                self.start + (self.end - self.start) * fraction)
-        self.check()
-
-    def step(self, index, total, every=100):
-        """Call inside loops; updates every `every` items and at the end."""
-        if index % every == 0 or index + 1 == total:
-            self.update((index + 1) / max(total, 1))
-
-
-def preview(items, limit=10):
-    items = [str(i) for i in items]
-    return ", ".join(items[:limit]) + (" ..." if len(items) > limit else "")
-
-
-# ======================================================================
-# VALUES
-# ======================================================================
-def is_null(value):
-    if value is None:
-        return True
-    return isinstance(value, QVariant) and value.isNull()
-
-
-def to_float(value):
-    """Finite float, or None when the value is empty or not numeric."""
-    if is_null(value):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
-
-
-def clean_text(value):
-    """Stripped text ('' for NULL). Whole floats lose the '.0' suffix."""
-    if is_null(value):
-        return ""
-    if isinstance(value, float) and value.is_integer():
-        value = int(value)
-    return str(value).strip()
-
-
-# ======================================================================
-# VALIDATION
-# ======================================================================
-def validate_layer(layer, label, geometry_types):
-    if layer is None:
-        raise InputError(f"Select the {label} layer.")
-    if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
-        raise InputError(f"The {label} layer is not a valid vector layer.")
-    if layer.geometryType() not in geometry_types:
-        raise InputError(f"The {label} layer has an unsupported geometry type.")
-    if layer.featureCount() == 0:
-        raise InputError(f"The {label} layer has no features.")
-
-
-def validate_field(layer, field_name, label, numeric=True, required=True):
-    """Return the field index, or -1 for an empty optional field."""
-    if not field_name:
-        if required:
-            raise InputError(f"Select the {label} field.")
-        return -1
-    index = layer.fields().indexFromName(field_name)
-    if index < 0:
-        raise InputError(
-            f"Field '{field_name}' ({label}) is not in layer '{layer.name()}'.")
-    if numeric and not layer.fields()[index].isNumeric():
-        raise InputError(f"The {label} field '{field_name}' must be numeric.")
-    return index
-
-
-def validate_crs(road_layer, facility_layer, population_layer, warnings):
-    """All layers need a CRS and the road network CRS must be projected."""
-    for label, layer in (("road network", road_layer),
-                         ("facility", facility_layer),
-                         ("population", population_layer)):
-        if not layer.crs().isValid():
-            raise InputError(
-                f"The {label} layer has no coordinate reference system. "
-                "Define its CRS first.")
-    crs = road_layer.crs()
-    if crs.isGeographic():
-        raise InputError(
-            f"The road network CRS ({crs.authid()}) is geographic. Reproject "
-            "the road layer to a projected CRS (e.g. the local UTM zone).")
-    if crs.authid() == "EPSG:3857":
-        add_warning(warnings,
-                    "The road network uses Web Mercator (EPSG:3857), which "
-                    "distorts distances. A UTM zone is recommended.")
-    for label, layer in (("Facility", facility_layer),
-                         ("Population", population_layer)):
-        if layer.crs() != crs:
-            add_warning(warnings,
-                        f"{label} layer CRS ({layer.crs().authid()}) differs "
-                        f"from the road CRS ({crs.authid()}); points were "
-                        "reprojected in memory (input data unchanged).")
-
-
-def meters_per_map_unit(crs):
-    factor = QgsUnitTypes.fromUnitToUnitFactor(
-        crs.mapUnits(), QgsUnitTypes.DistanceMeters)
-    if crs.mapUnits() == QgsUnitTypes.DistanceUnknownUnit or factor <= 0:
-        raise InputError(
-            f"The linear unit of CRS {crs.authid()} cannot be determined.")
-    return float(factor)
-
-
-# ======================================================================
-# REPROJECTION & REPRESENTATIVE POINTS
-# ======================================================================
-def make_transform(source_crs, target_crs):
-    """Coordinate transform using the project's datum transform settings,
-    or None when both CRS are equal."""
-    if source_crs == target_crs:
-        return None
-    transform = QgsCoordinateTransform(
-        source_crs, target_crs, QgsProject.instance().transformContext())
-    if not transform.isValid():
-        raise InputError(
-            f"Cannot transform {source_crs.authid()} to {target_crs.authid()}.")
-    return transform
-
-
-def reproject_geometry(geometry, transform):
-    """Return a reprojected copy, or None when the transformation fails."""
-    result = QgsGeometry(geometry)
-    if transform is None:
-        return result
-    try:
-        if result.transform(transform) != 0:
-            return None
-    except QgsCsException:
-        return None
-    return result
-
-
-def representative_point(geometry, method=POINT_ON_SURFACE):
-    """Return (QgsPointXY or None, is_multi_part_point)."""
-    if geometry is None or geometry.isNull() or geometry.isEmpty():
-        return None, False
-
-    if geometry.type() == QgsWkbTypes.PointGeometry:
-        if geometry.isMultipart():
-            parts = geometry.asMultiPoint()
-            if not parts:
-                return None, False
-            return QgsPointXY(parts[0]), len(parts) > 1
-        return QgsPointXY(geometry.asPoint()), False
-
-    shape = geometry
-    if not shape.isGeosValid():
-        repaired = shape.makeValid()
-        if not repaired.isNull() and not repaired.isEmpty():
-            shape = repaired
-
-    point = (shape.centroid() if method == CENTROID
-             else shape.pointOnSurface())
-    if point.isNull() or point.isEmpty():
-        return None, False
-    return QgsPointXY(point.asPoint()), False
-
-
-# ======================================================================
-# STANDARDIZED POINT DATA
-# ======================================================================
 @dataclass
 class PointData:
-    """Standardized supply or demand data, aligned by position."""
-    ids: list            # unique text IDs
-    values: np.ndarray   # capacity (S) or population (P)
-    points: list         # QgsPointXY in the road CRS, None if unavailable
-    features: list       # original QgsFeature objects (original geometry)
+    ids: list           # ID fitur QGIS (feature.id())
+    points: list        # list[QgsPointXY], urutan sama dengan ids
+    values: np.ndarray  # kapasitas atau populasi (float64)
 
 
-def prepare_points(layer, value_field, id_field, target_crs, method, kind,
-                   progress, warnings):
-    """
-    Read a facility or population layer into PointData.
+@dataclass
+class PreparedInputs:
+    crs: object
+    facilities: PointData
+    demand: PointData
+    warnings: list = field(default_factory=list)
 
-    kind='facility'   : empty/<=0 capacity -> 1.0; no capacity field -> all 1.0
-    kind='population' : empty/negative population -> 0.0
-    Without an ID field, the QGIS feature ID is used.
-    """
-    is_facility = kind == "facility"
-    label = "facility" if is_facility else "population"
-    value_index = validate_field(
-        layer, value_field,
-        "facility capacity" if is_facility else "population",
-        required=not is_facility)
-    id_index = validate_field(layer, id_field, f"{label} ID",
-                              numeric=False, required=False)
-    if is_facility and value_index < 0:
-        add_warning(warnings, "No capacity field selected: every facility "
-                              "capacity is set to 1.")
 
-    transform = make_transform(layer.crs(), target_crs)
-    total = layer.featureCount()
-    ids, values, points, features = [], [], [], []
-    seen, duplicates = set(), []
-    empty_ids = replaced = multi = 0
-    no_point = []
+@dataclass
+class OutputResult:
+    output_path: str    # path berkas hasil, dapat dimuat driver "ogr"
+    layer_name: str
+    is_temporary: bool
+    warnings: list = field(default_factory=list)
 
-    for position, feature in enumerate(layer.getFeatures()):
-        identifier = (clean_text(feature[id_index]) if id_index >= 0
-                      else str(feature.id()))
-        if not identifier:
-            empty_ids += 1
-        elif identifier in seen:
-            duplicates.append(identifier)
-        seen.add(identifier)
 
-        value = to_float(feature[value_index]) if value_index >= 0 else None
-        if is_facility:
-            if value is None or value <= 0:
-                if value_index >= 0:
-                    replaced += 1
-                value = 1.0
-        elif value is None or value < 0:
-            replaced += 1
-            value = 0.0
+# ----------------------------------------------------------------------
+# Pembantu umum
+# ----------------------------------------------------------------------
+def _is_canceled(feedback):
+    return feedback is not None and feedback.isCanceled()
 
-        point = None
-        if feature.hasGeometry():
-            geometry = reproject_geometry(feature.geometry(), transform)
-            if geometry is not None:
-                point, is_multi = representative_point(geometry, method)
-                multi += int(is_multi)
-        if point is None:
-            no_point.append(identifier)
 
-        ids.append(identifier)
-        values.append(value)
-        points.append(point)
-        features.append(QgsFeature(feature))
-        progress.step(position, total)
+def _set_progress(feedback, value):
+    if feedback is not None:
+        feedback.setProgress(value)
+
+
+# ----------------------------------------------------------------------
+# Validasi layer dan CRS
+# ----------------------------------------------------------------------
+def validate_layers(facility_layer, population_layer, road_layer):
+    """Validasi ketiga layer. Mengembalikan CRS kerja."""
+    specs = (
+        ("Facility", facility_layer, _POINT_POLYGON, "Point or Polygon"),
+        ("Population", population_layer, _POINT_POLYGON, "Point or Polygon"),
+        ("Road", road_layer, (QgsWkbTypes.LineGeometry,), "Line"),
+    )
+
+    for label, layer, geometry_types, expected in specs:
+        if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
+            raise InputError(f"{label} layer is not selected or is invalid.")
+        if layer.geometryType() not in geometry_types:
+            raise InputError(f"{label} layer must be of {expected} type.")
+        if layer.featureCount() == 0:
+            raise InputError(f"{label} layer has no features.")
+
+    for label, layer, _, _ in specs:
+        crs = layer.crs()
+        if not crs.isValid():
+            raise InputError(f"{label} layer has no valid CRS.")
+        if crs.isGeographic():
+            raise InputError(
+                f"{label} layer uses a geographic CRS ({crs.authid()}). "
+                "A projected CRS is required."
+            )
+        if crs.mapUnits() != QgsUnitTypes.DistanceMeters:
+            raise InputError(
+                f"{label} layer CRS ({crs.authid()}) does not use meters."
+            )
+
+    crs1 = facility_layer.crs()
+    crs2 = population_layer.crs()
+    crs3 = road_layer.crs()
+    if not (crs1 == crs2 == crs3):
+        details = "\n".join(
+            f"- {label}: "
+            f"{layer.crs().authid() or layer.crs().description() or 'custom CRS'}"
+            for label, layer, _, _ in specs
+        )
+        raise InputError(
+            "All input layers must use exactly the same CRS.\n" + details
+        )
+
+    return crs1
+
+
+def _numeric_field_index(layer, field_name, label):
+    idx = layer.fields().indexFromName(field_name) if field_name else -1
+    if idx < 0:
+        raise InputError(f"{label} field is not selected or does not exist.")
+    if not layer.fields()[idx].isNumeric():
+        raise InputError(f"{label} field '{field_name}' must be numeric.")
+    return idx
+
+
+# ----------------------------------------------------------------------
+# Geometri dan atribut
+# ----------------------------------------------------------------------
+def _representative_point(feature, label, point_method):
+    """Titik dipakai langsung; poligon dikonversi dengan pointOnSurface."""
+    prefix = f"{label} feature ID {feature.id()}"
+    geometry = feature.geometry()
+
+    if geometry.isNull() or geometry.isEmpty():
+        raise InputError(f"{prefix} has an empty geometry.")
+
+    if geometry.type() == QgsWkbTypes.PolygonGeometry:
+        if point_method != POINT_ON_SURFACE:
+            raise InputError(f"Unsupported point method: {point_method}")
+        if not geometry.isGeosValid():
+            raise InputError(
+                f"{prefix} has an invalid polygon geometry. "
+                "Repair it (e.g. with 'Fix geometries') first."
+            )
+        surface = geometry.pointOnSurface()
+        if surface.isNull() or surface.isEmpty():
+            raise InputError(f"{prefix}: pointOnSurface failed.")
+        point = QgsPointXY(surface.asPoint())
+    elif geometry.isMultipart():
+        parts = geometry.asMultiPoint()
+        if len(parts) != 1:
+            raise InputError(
+                f"{prefix} is a MultiPoint with {len(parts)} points. "
+                "Convert it to single parts first."
+            )
+        point = QgsPointXY(parts[0])
+    else:
+        point = QgsPointXY(geometry.asPoint())
+
+    if not (math.isfinite(point.x()) and math.isfinite(point.y())):
+        raise InputError(f"{prefix} has invalid coordinates.")
+    return point
+
+
+def _read_value(feature, idx, field_name, label):
+    """Nilai wajib terisi, berhingga, dan tidak negatif."""
+    prefix = f"{label} feature ID {feature.id()}, field '{field_name}'"
+    raw = feature[idx]
+
+    if raw is None or raw == NULL:
+        raise InputError(f"{prefix}: value is NULL.")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise InputError(f"{prefix}: value is not a number.")
+    if not math.isfinite(value) or value < 0:
+        raise InputError(f"{prefix}: value must be a finite number >= 0.")
+    return value
+
+
+def _extract_points(layer, field_name, label, point_method, feedback):
+    idx = _numeric_field_index(layer, field_name, label)
+    ids, points, values = [], [], []
+
+    for feature in layer.getFeatures():
+        if _is_canceled(feedback):
+            return None
+        points.append(_representative_point(feature, label, point_method))
+        values.append(_read_value(feature, idx, field_name, label))
+        ids.append(feature.id())
 
     if not ids:
-        raise InputError(f"The {label} layer has no features.")
-    if empty_ids:
-        raise InputError(f"{empty_ids} {label} ID value(s) are empty.")
-    if duplicates:
-        raise InputError(f"{label.capitalize()} IDs are not unique: "
-                         f"{preview(sorted(set(duplicates)))}")
-    if all(p is None for p in points):
-        raise InputError(f"No usable geometry in the {label} layer.")
-    if no_point:
-        add_warning(warnings,
-                    f"{len(no_point)} {label} feature(s) have no usable "
-                    f"geometry and cannot be routed: {preview(no_point)}")
-    if multi:
-        add_warning(warnings,
-                    f"{multi} multipoint {label} feature(s): only the first "
-                    "part was used.")
-    if replaced:
-        rule = ("empty or <= 0 capacity value(s) replaced by 1" if is_facility
-                else "empty or negative population value(s) treated as 0")
-        add_warning(warnings, f"{replaced} {rule}.")
+        raise InputError(f"No features could be read from the {label} layer.")
 
-    values = np.asarray(values, dtype=float)
-    if not is_facility and values.sum() <= 0:
-        raise InputError("Total population is 0. Check the population field.")
-    log_info(f"{len(ids)} {label} features; total value {values.sum():.2f}")
-    return PointData(ids, values, points, features)
+    array = np.asarray(values, dtype=np.float64)
+    if not np.any(array > 0):
+        raise InputError(f"All values in {label} field '{field_name}' are zero.")
+
+    return PointData(ids=ids, points=points, values=array)
 
 
-# ======================================================================
-# OUTPUT PATHS
-# ======================================================================
-def resolve_output_path(path):
-    """Return (absolute_path, driver, is_temporary)."""
-    path = (path or "").strip()
-    if not path:
-        return (QgsProcessingUtils.generateTempFilename("E2SFCA_Result.gpkg"),
-                DRIVER_GPKG, True)
-    path = os.path.abspath(os.path.expanduser(path))
+def prepare_inputs(facility_layer, capacity_field,
+                   population_layer, population_field,
+                   road_layer, point_method=POINT_ON_SURFACE,
+                   feedback=None):
+    """Validasi dan ekstraksi data. Mengembalikan None jika dibatalkan."""
+    _set_progress(feedback, 0)
+    crs = validate_layers(facility_layer, population_layer, road_layer)
+
+    facilities = _extract_points(
+        facility_layer, capacity_field, "Facility", point_method, feedback)
+    if facilities is None:
+        return None
+    _set_progress(feedback, 5)
+
+    demand = _extract_points(
+        population_layer, population_field, "Population",
+        point_method, feedback)
+    if demand is None:
+        return None
+    _set_progress(feedback, 10)
+
+    warnings = []
+    for label, data in (("facility", facilities), ("population", demand)):
+        zero_count = int(np.count_nonzero(data.values == 0))
+        if zero_count:
+            warnings.append(f"{zero_count} {label} feature(s) have a value of 0.")
+
+    return PreparedInputs(crs, facilities, demand, warnings)
+
+
+# ----------------------------------------------------------------------
+# Output
+# ----------------------------------------------------------------------
+def _normalized_path(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _source_path(layer):
+    parts = QgsProviderRegistry.instance().decodeUri(
+        layer.providerType(), layer.source())
+    return parts.get("path", "")
+
+
+def _output_driver(path, protected_layers):
+    """Validasi path output dan kembalikan nama driver."""
     extension = os.path.splitext(path)[1].lower()
-    if not extension:
-        path, extension = path + ".gpkg", ".gpkg"
-    if extension not in (".gpkg", ".shp"):
-        raise InputError("The output must be a GeoPackage (.gpkg) or an "
-                         "ESRI Shapefile (.shp).")
-    if not os.path.isdir(os.path.dirname(path)):
-        raise InputError(
-            f"The output folder does not exist:\n{os.path.dirname(path)}")
-    driver = DRIVER_GPKG if extension == ".gpkg" else DRIVER_SHP
-    return path, driver, False
+    if extension not in _DRIVERS:
+        raise InputError("The output file must have a .gpkg or .shp extension.")
+
+    directory = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(directory):
+        raise InputError(f"The output folder does not exist:\n{directory}")
+
+    # Untuk mencegah tumpang tindih berkas sumber input
+    target = _normalized_path(path)
+    for layer in protected_layers:
+        source = _source_path(layer)
+        if source and _normalized_path(source) == target:
+            raise InputError(
+                f"The output file cannot overwrite the source of '{layer.name()}'."
+            )
+    return _DRIVERS[extension]
 
 
-def layer_source_path(layer):
-    return layer.source().split("|")[0]
+def _build_result_layer(demand_layer, demand, scores, scaled_scores,
+                        reachable_counts, name, feedback):
+    """Layer perantara: atribut demand asli ditambah 3 field hasil."""
+    expected = (len(demand.ids),)
+    scores = np.asarray(scores, dtype=np.float64)
+    scaled_scores = np.asarray(scaled_scores, dtype=np.float64)
+    reachable_counts = np.asarray(reachable_counts)
+
+    for array in (scores, scaled_scores, reachable_counts):
+        if array.shape != expected:
+            raise InputError(
+                "The number of results does not match the demand features.")
+        if not np.all(np.isfinite(array)):
+            raise InputError("The calculation produced non-finite results.")
+
+    result_by_id = {}
+    for fid, score, scaled, count in zip(
+            demand.ids, scores.tolist(), scaled_scores.tolist(),
+            reachable_counts.tolist()):
+        result_by_id[fid] = [float(score), float(scaled), int(count)]
+
+    source_fields = demand_layer.fields()
+    # Field hasil dari proses sebelumnya diganti agar tidak terduplikasi
+    kept = [i for i in range(source_fields.count())
+            if source_fields[i].name().upper() not in _RESULT_FIELDS]
+
+    fields = QgsFields()
+    for i in kept:
+        fields.append(source_fields[i])
+    fields.append(QgsField(SCORE_FIELD, QVariant.Double, "double", 24, 15))
+    fields.append(QgsField(SCALED_FIELD, QVariant.Double, "double", 24, 15))
+    fields.append(QgsField(COUNT_FIELD, QVariant.Int, "integer", 10))
+
+    result_layer = QgsMemoryProviderUtils.createMemoryLayer(
+        name, fields, demand_layer.wkbType(), demand_layer.crs())
+    if not result_layer.isValid():
+        raise RuntimeError("Failed to create the intermediate result layer.")
+
+    features = []
+    for source in demand_layer.getFeatures():
+        if _is_canceled(feedback):
+            return None
+        if source.id() not in result_by_id:
+            raise InputError("The population layer changed during processing.")
+        target = QgsFeature(result_layer.fields())
+        target.setGeometry(source.geometry())  # geometri asli
+        target.setAttributes(
+            [source[i] for i in kept] + result_by_id[source.id()])
+        features.append(target)
+
+    if len(features) != len(result_by_id):
+        raise InputError("The population layer changed during processing.")
+
+    ok, _ = result_layer.dataProvider().addFeatures(features)
+    if not ok:
+        raise RuntimeError("Failed to add features to the result layer.")
+    result_layer.updateExtents()
+    return result_layer
 
 
-def ensure_not_input(paths, layers):
-    """Refuse to overwrite a file that is one of the inputs."""
-    def key(p):
-        return os.path.normcase(os.path.realpath(p))
+def _save_default_style(layer, path):
+    """Simpan Graduated Renderer SAI_E2SFCA sebagai .qml pendamping.
 
-    sources = {key(layer_source_path(layer)) for layer in layers
-               if os.path.isfile(layer_source_path(layer))}
-    for path in paths:
-        if path and key(path) in sources:
-            raise InputError("The output would overwrite an input file:\n"
-                             f"{path}\nChoose another file name.")
-
-
-# ======================================================================
-# FIELD NAMES & SCHEMA
-# ======================================================================
-def sanitize_shp_field_names(names, reserved=()):
+    Mengembalikan True jika berhasil.
     """
-    Names valid for a Shapefile: [A-Za-z0-9_], <= 10 characters, unique
-    (case-insensitive). `reserved` names are never given to other fields.
+    method = QgsClassificationQuantile()
+    method.setLabelPrecision(8)  # A_i asli umumnya bernilai kecil
+
+    renderer = QgsGraduatedSymbolRenderer(SCORE_FIELD)
+    renderer.setSourceSymbol(QgsSymbol.defaultSymbol(layer.geometryType()))
+    renderer.setClassificationMethod(method)
+    renderer.updateClasses(layer, _STYLE_CLASSES)
+    if not renderer.ranges():
+        return False
+    renderer.updateColorRamp(
+        QgsGradientColorRamp(QColor("#fee8c8"), QColor("#b30000")))
+
+    layer.setRenderer(renderer)
+    _, saved = layer.saveNamedStyle(os.path.splitext(path)[0] + ".qml")
+    return saved
+
+
+def write_output(demand_layer, demand, scores, scaled_scores,
+                 reachable_counts, output_path="",
+                 protected_layers=(), warnings=None, feedback=None):
+    """Simpan hasil ke .gpkg/.shp; path kosong menjadi GeoPackage sementara.
+
+    Mengembalikan None jika dibatalkan.
     """
-    used = {n.upper() for n in reserved}
-    result = []
-    for name in names:
-        base = re.sub(r"[^A-Za-z0-9_]", "_", name) or "FIELD"
-        candidate, counter = base[:10], 0
-        while candidate.upper() in used:
-            counter += 1
-            suffix = str(counter)
-            candidate = base[:10 - len(suffix)] + suffix
-        used.add(candidate.upper())
-        result.append(candidate)
-    return result
+    _set_progress(feedback, 90)
+    path = (output_path or "").strip()
+    is_temporary = not path
+    warnings = list(warnings or [])
 
+    if is_temporary:
+        path = QgsProcessingUtils.generateTempFilename(
+            f"{RESULT_LAYER_NAME}.gpkg")
+        name = RESULT_LAYER_NAME
+        driver = "GPKG"
+    else:
+        driver = _output_driver(path, [demand_layer, *protected_layers])
+        name = os.path.splitext(os.path.basename(path))[0]
 
-def make_field(name, kind, length=254):
-    """kind: 'double', 'int', or 'text'."""
-    if kind == "double":
-        return QgsField(name, QVariant.Double, "double", 24, 15)
-    if kind == "int":
-        return QgsField(name, QVariant.Int, "integer", 10)
-    return QgsField(name, QVariant.String, "string", length)
+    result_layer = _build_result_layer(
+        demand_layer, demand, scores, scaled_scores,
+        reachable_counts, name, feedback)
+    if result_layer is None or _is_canceled(feedback):
+        return None
 
-
-def _source_schema(source_fields, result_names, driver, warnings):
-    """Original fields to keep -> (list of (index, QgsField, as_text))."""
-    taken = {n.upper() for n in result_names}
-    kept, replaced = [], []
-    for index, field in enumerate(source_fields):
-        if field.name().upper() in taken:
-            replaced.append(field.name())
-            continue
-        kept.append((index, QgsField(field), False))
-    if replaced:
-        add_warning(warnings, "Original field(s) replaced by result fields in "
-                              f"the output: {preview(replaced)}")
-
-    if driver == DRIVER_GPKG:
-        # 'fid' is the GeoPackage primary key; keep source values elsewhere
-        used = taken | {f.name().upper() for _, f, _ in kept}
-        for _, field, _ in kept:
-            if field.name().lower() == "fid":
-                name, counter = "src_fid", 1
-                while name.upper() in used:
-                    counter += 1
-                    name = f"src_fid{counter}"
-                field.setName(name)
-                used.add(name.upper())
-        return kept
-
-    names = [f.name() for _, f, _ in kept]
-    new_names = sanitize_shp_field_names(names, reserved=result_names)
-    renamed = [f"{a} -> {b}" for a, b in zip(names, new_names) if a != b]
-    if renamed:
-        add_warning(warnings, "Field names adjusted for Shapefile: "
-                              f"{preview(renamed)}")
-    supported = (QVariant.Int, QVariant.UInt, QVariant.LongLong,
-                 QVariant.ULongLong, QVariant.Double, QVariant.String,
-                 QVariant.Date)
-    adjusted = []
-    for (index, field, _), name in zip(kept, new_names):
-        if field.type() in supported:
-            field.setName(name)
-            adjusted.append((index, field, False))
-        else:
-            adjusted.append((index, make_field(name, "text"), True))
-    return adjusted
-
-
-# ======================================================================
-# WRITING
-# ======================================================================
-def _write_vector(path, driver, layer_name, fields, wkb_type, crs, rows,
-                  progress, total, new_file=True):
-    """Write rows of (geometry or None, attribute list) to a dataset."""
     options = QgsVectorFileWriter.SaveVectorOptions()
     options.driverName = driver
-    options.layerName = layer_name
     options.fileEncoding = "UTF-8"
-    options.actionOnExistingFile = (
-        QgsVectorFileWriter.CreateOrOverwriteFile if new_file
-        else QgsVectorFileWriter.CreateOrOverwriteLayer)
-    writer = QgsVectorFileWriter.create(
-        path, fields, wkb_type, crs,
-        QgsProject.instance().transformContext(), options)
-    try:
-        if writer.hasError() != QgsVectorFileWriter.NoError:
-            raise InputError(
-                f"Cannot create the output file:\n{writer.errorMessage()}")
-        for position, (geometry, attributes) in enumerate(rows):
-            feature = QgsFeature(fields)
-            if geometry is not None:
-                feature.setGeometry(geometry)
-            feature.setAttributes(attributes)
-            if not writer.addFeature(feature):
-                raise RuntimeError(
-                    f"Failed to write a feature: {writer.errorMessage()}")
-            if progress is not None:
-                progress.step(position, total)
-    finally:
-        del writer   # flush and close the file
+    options.layerName = name
+    options.feedback = feedback
+    if driver == "GPKG":
+        # Atribut 'fid' bawaan sumber tidak dipakai sebagai kunci utama
+        options.layerOptions = ["FID=e2sfca_fid"]
 
+    response = QgsVectorFileWriter.writeAsVectorFormatV3(
+        result_layer, path, QgsProject.instance().transformContext(), options)
+    if _is_canceled(feedback):
+        return None  # berkas yang baru sebagian tertulis mungkin tersisa
+    if response[0] != QgsVectorFileWriter.NoError:
+        raise RuntimeError(f"Failed to write the output file: {response[1]}")
 
-def write_features(path, driver, layer_name, source_layer, features,
-                   result_columns, progress, warnings, new_file=True):
-    """
-    Write the original features (original geometry, CRS, and attributes)
-    plus result columns.
+    saved_layer = QgsVectorLayer(path, name, "ogr")
+    if not saved_layer.isValid():
+        raise RuntimeError("The output was written but cannot be loaded.")
 
-    result_columns: list of (name, kind, values); None or NaN means empty.
-    """
-    result_names = [c[0] for c in result_columns]
-    schema = _source_schema(source_layer.fields(), result_names, driver,
-                            warnings)
-    fields = QgsFields()
-    for _, field, _ in schema:
-        fields.append(field)
-    for name, kind, _ in result_columns:
-        fields.append(make_field(name, kind))
-    if fields.count() != len(schema) + len(result_columns):
-        raise InputError("The output has duplicate field names. Rename the "
-                         "duplicated fields in the input layer.")
+    if not _save_default_style(saved_layer, path):
+        warnings.append(
+            "The default graduated style could not be created or saved "
+            "(for example, when all index values are NULL)."
+        )
 
-    wkb_type = source_layer.wkbType()
-    if driver == DRIVER_GPKG:
-        wkb_type = QgsWkbTypes.multiType(wkb_type)
-    coded = set()
+    if driver == "ESRI Shapefile":
+        warnings.append(
+            "Shapefile may shorten field names and limits decimal precision; "
+            "use GeoPackage for exact score comparison."
+        )
 
-    def convert(position, name, kind, value):
-        if value is not None and isinstance(value, (float, np.floating)) \
-                and math.isnan(value):
-            value = None
-        if value is None:
-            if driver == DRIVER_SHP and name in SHP_NULL_CODES:
-                coded.add(position)
-                return SHP_NULL_CODES[name]
-            return None
-        if kind == "double":
-            return float(value)
-        if kind == "int":
-            return int(value)
-        return str(value)
-
-    def rows():
-        for position, feature in enumerate(features):
-            geometry = None
-            if feature.hasGeometry():
-                geometry = QgsGeometry(feature.geometry())
-                if QgsWkbTypes.isMultiType(wkb_type):
-                    geometry.convertToMultiType()
-            source = feature.attributes()
-            attributes = []
-            for index, _, as_text in schema:
-                value = source[index]
-                if as_text:
-                    value = None if is_null(value) else str(
-                        value.toString() if hasattr(value, "toString")
-                        else value)
-                attributes.append(value)
-            for name, kind, values in result_columns:
-                attributes.append(
-                    convert(position, name, kind, values[position]))
-            yield geometry, attributes
-
-    _write_vector(path, driver, layer_name, fields, wkb_type,
-                  source_layer.crs(), rows(), progress, len(features),
-                  new_file)
-    if coded:
-        add_warning(warnings,
-                    "Shapefile cannot store NULL: unassessed results of "
-                    f"{len(coded)} feature(s) use the codes SAI_E2SFCA/A_SCL "
-                    "= -9999, A_CLS = 0, UNDERSRV = -1.")
-
-
-def write_gpkg_table(path, layer_name, columns, progress):
-    """Append a non-spatial table to an existing GeoPackage.
-    columns: list of (name, kind, values)."""
-    fields = QgsFields()
-    for name, kind, _ in columns:
-        fields.append(make_field(name, kind))
-    total = len(columns[0][2])
-    rows = ((None, [c[2][i] for c in columns]) for i in range(total))
-    _write_vector(path, DRIVER_GPKG, layer_name, fields, QgsWkbTypes.NoGeometry,
-                  QgsCoordinateReferenceSystem(), rows, progress, total,
-                  new_file=False)
-
-
-def write_csv(path, columns, progress):
-    total = len(columns[0][2])
-    with open(path, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow([c[0] for c in columns])
-        for i in range(total):
-            writer.writerow([c[2][i] for c in columns])
-            if progress is not None:
-                progress.step(i, total, every=1000)
-
-
-# ======================================================================
-# STAGED SAVING
-# ======================================================================
-class StagedOutput:
-    """
-    Write into a staging folder, then move the files to the destination only
-    after everything succeeded. A canceled or failed run therefore does not
-    leave partial files or destroy an earlier output.
-    """
-
-    def __init__(self, target_dir):
-        self.target_dir = target_dir
-        self.directory = None
-
-    def __enter__(self):
-        try:
-            self.directory = tempfile.mkdtemp(prefix=".e2sfca_",
-                                              dir=self.target_dir)
-        except OSError as error:
-            raise InputError(f"Cannot write to the output folder:\n{error}")
-        return self
-
-    def __exit__(self, *args):
-        shutil.rmtree(self.directory, ignore_errors=True)
-        return False
-
-    def path(self, file_name):
-        return os.path.join(self.directory, file_name)
-
-    def commit(self):
-        try:
-            produced = sorted(os.listdir(self.directory))
-            # Remove old shapefile side files (e.g. a stale spatial index)
-            for name in produced:
-                stem, extension = os.path.splitext(name)
-                if extension.lower() == ".shp":
-                    for side in SHP_SIDECARS:
-                        old = os.path.join(self.target_dir, stem + side)
-                        if os.path.exists(old):
-                            os.remove(old)
-            for name in produced:
-                os.replace(os.path.join(self.directory, name),
-                           os.path.join(self.target_dir, name))
-        except OSError as error:
-            raise InputError(
-                "The output file cannot be replaced. It may be open in QGIS "
-                "or another program. Remove that layer or choose another file "
-                f"name.\n{error}")
+    _set_progress(feedback, 100)
+    return OutputResult(path, name, is_temporary, warnings)
