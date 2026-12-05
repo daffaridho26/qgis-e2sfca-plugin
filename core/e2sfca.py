@@ -10,7 +10,6 @@ from .utils import InputError
 DECAY_GAUSSIAN = "Gaussian Function"
 DECAY_QUADRATIC = "Quadratic Function"
 DECAY_EXPONENTIAL = "Exponential Function"
-SCALE_FACTOR = 10000.0  # rasio per 10.000 penduduk
 
 _DECAY_FUNCTIONS = (DECAY_GAUSSIAN, DECAY_QUADRATIC, DECAY_EXPONENTIAL)
 
@@ -18,7 +17,6 @@ _DECAY_FUNCTIONS = (DECAY_GAUSSIAN, DECAY_QUADRATIC, DECAY_EXPONENTIAL)
 @dataclass
 class E2SFCAResult:
     scores: np.ndarray            # A_i asli, (n_demand,)
-    scaled_scores: np.ndarray     # A_i * SCALE_FACTOR, (n_demand,)
     reachable_counts: np.ndarray  # jumlah fasilitas dengan W > 0
     warnings: list = field(default_factory=list)
 
@@ -83,33 +81,44 @@ def compute_weights(cost_matrix, cutoff, decay_function, beta=3.0):
 # ----------------------------------------------------------------------
 # E2SFCA
 # ----------------------------------------------------------------------
-def calculate(cost_matrix, capacities, populations, cutoff,
+def calculate(cost_fd, cost_df, capacities, populations, cutoff,
               decay_function, beta=3.0, feedback=None):
     """Hitung indeks aksesibilitas E2SFCA.
 
-    cost_matrix berukuran (n_facility, n_demand).
+    cost_fd: biaya fasilitas -> demand, (n_facility, n_demand), untuk Step 1.
+    cost_df: biaya demand -> fasilitas, ukuran sama, untuk Step 2.
+    Jika arah tidak didefinisikan, cost_df adalah objek yang sama dengan
+    cost_fd.
     Mengembalikan None jika dibatalkan.
     """
     if _is_canceled(feedback):
         return None
     _set_progress(feedback, 80)
 
-    cost = np.asarray(cost_matrix, dtype=np.float64)
-    if cost.ndim != 2 or 0 in cost.shape:
+    same_matrix = cost_df is cost_fd
+    cost_fd = np.asarray(cost_fd, dtype=np.float64)
+    if cost_fd.ndim != 2 or 0 in cost_fd.shape:
         raise InputError("The cost matrix must be a non-empty 2D array.")
-    n_facility, n_demand = cost.shape
+    n_facility, n_demand = cost_fd.shape
+
+    if not same_matrix:
+        cost_df = np.asarray(cost_df, dtype=np.float64)
+        if cost_df.shape != cost_fd.shape:
+            raise InputError("The two cost matrices must have the same shape.")
 
     capacities = _validate_vector(capacities, n_facility, "Capacities")
     populations = _validate_vector(populations, n_demand, "Populations")
 
-    weights = compute_weights(cost, cutoff, decay_function, beta)
-    reachable_counts = np.count_nonzero(weights > 0, axis=0)
+    weights_fd = compute_weights(cost_fd, cutoff, decay_function, beta)
+    weights_df = (weights_fd if same_matrix
+                  else compute_weights(cost_df, cutoff, decay_function, beta))
+    reachable_counts = np.count_nonzero(weights_df > 0, axis=0)
     if _is_canceled(feedback):
         return None
     _set_progress(feedback, 83)
 
-    # Step 1: rasio kapasitas terhadap populasi terbobot
-    weighted_population = weights @ populations
+    # Step 1: rasio kapasitas terhadap populasi terbobot (fasilitas -> demand)
+    weighted_population = weights_fd @ populations
     served = weighted_population > 0
     ratios = np.divide(
         capacities,
@@ -121,33 +130,24 @@ def calculate(cost_matrix, capacities, populations, cutoff,
         return None
     _set_progress(feedback, 86)
 
-    # Step 2: jumlah rasio terbobot untuk tiap titik demand
-    scores = weights.T @ ratios
-    scores[populations == 0] = 0.0
-    scaled_scores = scores * SCALE_FACTOR
+    # Step 2: jumlah rasio terbobot tiap titik demand (demand -> fasilitas)
+    scores = weights_df.T @ ratios
 
-    if not np.all(np.isfinite(scaled_scores)):
+    if not np.all(np.isfinite(scores)):
         raise InputError(
             "The calculation produced non-finite scores. "
             "Check the capacity and population values."
         )
 
     warnings = []
-    unreachable = int(np.count_nonzero(reachable_counts == 0))
-    if unreachable:
+    unserved_facilities = int(np.count_nonzero(~served))
+    if unserved_facilities:
         warnings.append(
-            f"{unreachable} demand point(s) have no reachable facility; "
-            "their accessibility score was set to 0."
-        )
-    zero_scores = int(np.count_nonzero(
-        (populations > 0) & (reachable_counts > 0) & (scores == 0)))
-    if zero_scores:
-        warnings.append(
-            f"{zero_scores} populated demand point(s) with reachable "
-            "facilities have an accessibility score of 0."
+            f"{unserved_facilities} facility point(s) have a weighted "
+            "population of 0; their capacity ratio was set to 0."
         )
 
     if _is_canceled(feedback):
         return None
     _set_progress(feedback, 90)
-    return E2SFCAResult(scores, scaled_scores, reachable_counts, warnings)
+    return E2SFCAResult(scores, reachable_counts, warnings)
