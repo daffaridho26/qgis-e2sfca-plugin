@@ -37,7 +37,15 @@ _UNUSED_DIRECTION = "__e2sfca_unused_{}__"
 
 @dataclass
 class CostMatrixResult:
-    cost_matrix: np.ndarray  # (jumlah_fasilitas, jumlah_demand)
+    """Kedua matriks berukuran (jumlah_fasilitas, jumlah_demand).
+
+    cost_fd[j, i]: biaya fasilitas j -> demand i  (dipakai Step 1)
+    cost_df[j, i]: biaya demand i -> fasilitas j  (dipakai Step 2)
+    Jika arah tidak didefinisikan, keduanya adalah objek yang sama.
+    """
+    cost_fd: np.ndarray
+    cost_df: np.ndarray
+    directed: bool
     warnings: list = field(default_factory=list)
 
 
@@ -157,7 +165,7 @@ def _prepare_network(road_layer, crs, direction, is_travel_time,
     Mode waktu memakai salinan sementara dengan kecepatan yang selalu > 0.
     """
     if not is_travel_time:
-        return road_layer, direction, QgsNetworkDistanceStrategy()
+        return road_layer, direction, QgsNetworkDistanceStrategy
 
     direction_index = direction[0]
     fields = QgsFields()
@@ -207,24 +215,32 @@ def _prepare_network(road_layer, crs, direction, is_travel_time,
         direction = (0, *direction[1:])
 
     # biaya (menit) = meter / (km/jam * 1000 / 60)
-    strategy = QgsNetworkSpeedStrategy(
-        new_speed_index, float(default_speed), _KMH_TO_M_PER_MIN)
-    return network, direction, strategy
+    def make_strategy():
+        return QgsNetworkSpeedStrategy(
+            new_speed_index, float(default_speed), _KMH_TO_M_PER_MIN)
+
+    return network, direction, make_strategy
 
 # ----------------------------------------------------------------------
 # Graph
 # ----------------------------------------------------------------------
-def _build_graph(road_layer, crs, points, direction, strategy, feedback):
-    """Mengembalikan (graph, tied_points), atau None jika dibatalkan."""
-    direction_index, forward, backward, both = direction
+def _build_graph(road_layer, crs, points, direction, strategy,
+                 reverse, feedback, start, span):
+    """Mengembalikan (graph, tied_points), atau None jika dibatalkan.
 
-    # Graf emang sengaja dibalik (backward <-> forward): Dijkstra dari fasilitas
-    # pada graph terbalik menghasilkan biaya demand -> fasilitas.
+    reverse False: graf sesuai arah jalan (biaya fasilitas -> demand).
+    reverse True : nilai forward dan backward ditukar, sehingga Dijkstra
+                   dari fasilitas menghasilkan biaya demand -> fasilitas.
+    """
+    direction_index, forward, backward, both = direction
+    direct_value, reverse_value = (
+        (backward, forward) if reverse else (forward, backward))
+
     director = QgsVectorLayerDirector(
         road_layer,
         direction_index,
-        backward,
-        forward,
+        direct_value,
+        reverse_value,
         both,
         QgsVectorLayerDirector.DirectionBoth,
     )
@@ -235,11 +251,11 @@ def _build_graph(road_layer, crs, points, direction, strategy, feedback):
 
     graph_feedback = None
     if feedback is not None:
-        # Feedback terpisah agar progress director dipetakan ke 15-40%
+        # Feedback terpisah agar progress director dipetakan ke rentang graf
         graph_feedback = QgsFeedback()
 
         def forward_progress(value):
-            feedback.setProgress(15 + 0.25 * value)
+            feedback.setProgress(start + span * value / 100.0)
 
         graph_feedback.progressChanged.connect(forward_progress)
         feedback.canceled.connect(graph_feedback.cancel)
@@ -277,6 +293,55 @@ def _snap_warning(label, original_points, tied_points, vertices):
         f"(maximum {max(far):.1f} m). They were still included."
     )
 
+def _point_warnings(facility_points, demand_points, tied_points, vertices):
+    """Peringatan titik tak terhubung dan jarak snap jauh."""
+    n_facility = len(facility_points)
+    groups = (
+        ("facility", facility_points,
+         tied_points[:n_facility], vertices[:n_facility]),
+        ("demand", demand_points,
+         tied_points[n_facility:], vertices[n_facility:]),
+    )
+    warnings = []
+    for label, originals, snapped, group_vertices in groups:
+        unattached = sum(1 for v in group_vertices if v < 0)
+        if unattached:
+            warnings.append(
+                f"{unattached} {label} point(s) could not be attached "
+                "to the network."
+            )
+        message = _snap_warning(label, originals, snapped, group_vertices)
+        if message:
+            warnings.append(message)
+    return warnings
+
+
+def _dijkstra_matrix(graph, facility_vertices, demand_vertices, cutoff,
+                     feedback, start, span):
+    """Biaya terpendek dari tiap fasilitas ke tiap demand, (fasilitas, demand).
+
+    dijkstra() menghitung seluruh pohon; cut-off diterapkan setelahnya.
+    Mengembalikan None jika dibatalkan.
+    """
+    n_facility = len(facility_vertices)
+    demand_vertices = np.asarray(demand_vertices, dtype=np.int64)
+    attached = demand_vertices >= 0
+
+    matrix = np.full((n_facility, len(demand_vertices)), np.inf,
+                     dtype=np.float64)
+
+    for i, start_vertex in enumerate(facility_vertices):
+        if _is_canceled(feedback):
+            return None
+        if start_vertex >= 0:
+            _, costs = QgsGraphAnalyzer.dijkstra(graph, start_vertex, 0)
+            costs = np.asarray(costs, dtype=np.float64)
+            matrix[i, attached] = costs[demand_vertices[attached]]
+        _set_progress(feedback, start + span * (i + 1) / n_facility)
+
+    matrix[matrix > cutoff] = np.inf
+    return matrix
+
 
 # ----------------------------------------------------------------------
 # Matriks biaya
@@ -285,8 +350,11 @@ def build_matrix(road_layer, crs, facility_points, demand_points, cutoff,
                  is_travel_time=False, direction_field="",
                  forward_value="", backward_value="", both_value="",
                  speed_field="", default_speed=30.0, feedback=None):
-    """Matriks biaya demand -> fasilitas, berukuran (fasilitas, demand).
+    """Matriks biaya fasilitas -> demand dan demand -> fasilitas.
 
+    Arah tidak didefinisikan: satu graf dua arah, kedua matriks sama.
+    Arah didefinisikan: dua graf (searah dan terbalik), kedua matriks
+    dapat berbeda.
     Satuan biaya dan cutoff: meter, atau menit jika is_travel_time True.
     Mengembalikan None jika dibatalkan.
     """
@@ -295,9 +363,8 @@ def build_matrix(road_layer, crs, facility_points, demand_points, cutoff,
     facility_points = list(facility_points)
     demand_points = list(demand_points)
     n_facility = len(facility_points)
-    n_demand = len(demand_points)
 
-    if not n_facility or not n_demand:
+    if not n_facility or not demand_points:
         raise InputError("Facility and demand points must not be empty.")
     if not math.isfinite(cutoff) or cutoff <= 0:
         raise InputError("The cut-off must be greater than 0.")
@@ -307,6 +374,7 @@ def build_matrix(road_layer, crs, facility_points, demand_points, cutoff,
     direction = _direction_settings(
         road_layer, direction_field,
         forward_value, backward_value, both_value)
+    directed = direction[0] >= 0
 
     speed_index = -1
     if is_travel_time and speed_field:
@@ -322,65 +390,54 @@ def build_matrix(road_layer, crs, facility_points, demand_points, cutoff,
         speed_index, default_speed, feedback)
     if prepared_network is None:
         return None
-    network_layer, network_direction, strategy = prepared_network
+    network_layer, network_direction, make_strategy = prepared_network
 
-    built = _build_graph(
-        network_layer, crs, facility_points + demand_points,
-        network_direction, strategy, feedback)
-    if built is None:
-        return None
-    graph, tied_points = built
-    _set_progress(feedback, 40)
+    all_points = facility_points + demand_points
+    reverse_flags = (False, True) if directed else (False,)
+    span = 65.0 / len(reverse_flags)  # rentang progress 15-80 per graf
+    build_span = span * 0.4
 
-    vertices = [graph.findVertex(point) for point in tied_points]
-    facility_vertices = vertices[:n_facility]
-    demand_vertices = np.asarray(vertices[n_facility:], dtype=np.int64)
+    matrices = []
+    for k, reverse in enumerate(reverse_flags):
+        start = 15 + k * span
 
-    groups = (
-        ("facility", facility_points,
-         tied_points[:n_facility], facility_vertices),
-        ("demand", demand_points,
-         tied_points[n_facility:], vertices[n_facility:]),
-    )
-    for label, originals, snapped, group_vertices in groups:
-        unattached = sum(1 for v in group_vertices if v < 0)
-        if unattached:
-            warnings.append(
-                f"{unattached} {label} point(s) could not be attached "
-                "to the network."
-            )
-        message = _snap_warning(label, originals, snapped, group_vertices)
-        if message:
-            warnings.append(message)
-
-    cost_matrix = np.full((n_facility, n_demand), np.inf, dtype=np.float64)
-    attached = demand_vertices >= 0
-
-    for i, start_vertex in enumerate(facility_vertices):
-        if _is_canceled(feedback):
+        built = _build_graph(
+            network_layer, crs, all_points, network_direction,
+            make_strategy(), reverse, feedback, start, build_span)
+        if built is None:
             return None
-        if start_vertex >= 0:
-            _, costs = QgsGraphAnalyzer.dijkstra(graph, start_vertex, 0)
-            costs = np.asarray(costs, dtype=np.float64)
-            cost_matrix[i, attached] = costs[demand_vertices[attached]]
-        _set_progress(feedback, 40 + 40 * (i + 1) / n_facility)
+        graph, tied_points = built
 
-    if _is_canceled(feedback):
-        return None
+        vertices = [graph.findVertex(point) for point in tied_points]
+        if k == 0:  # peringatan titik cukup dilaporkan sekali
+            warnings += _point_warnings(
+                facility_points, demand_points, tied_points, vertices)
 
-    # dijkstra menghitung seluruh pohon; cut-off diterapkan setelahnya
-    cost_matrix[cost_matrix > cutoff] = np.inf
+        matrix = _dijkstra_matrix(
+            graph, vertices[:n_facility], vertices[n_facility:], cutoff,
+            feedback, start + build_span, span - build_span)
+        if matrix is None:
+            return None
+        matrices.append(matrix)
 
-    reachable = np.isfinite(cost_matrix)
+    cost_fd = matrices[0]
+    cost_df = matrices[1] if directed else cost_fd
+
     unit = "min" if is_travel_time else "m"
-    for label, other, axis in (("facility", "demand", 1),
-                               ("demand", "facility", 0)):
-        unmatched = int(np.count_nonzero(~reachable.any(axis=axis)))
-        if unmatched:
-            warnings.append(
-                f"{unmatched} {label} point(s) have no connected {other} "
-                f"point within the cut-off ({cutoff:g} {unit})."
-            )
+    unmatched_facility = int(np.count_nonzero(
+        ~np.isfinite(cost_fd).any(axis=1)))
+    unmatched_demand = int(np.count_nonzero(
+        ~np.isfinite(cost_df).any(axis=0)))
+    if unmatched_facility:
+        warnings.append(
+            f"{unmatched_facility} facility point(s) have no connected demand "
+            f"point within the cut-off ({cutoff:g} {unit})."
+        )
+    if unmatched_demand:
+        warnings.append(
+            f"{unmatched_demand} demand point(s) have no connected facility "
+            f"point within the cut-off ({cutoff:g} {unit})."
+        )
 
     _set_progress(feedback, 80)
-    return CostMatrixResult(cost_matrix, warnings)
+    return CostMatrixResult(cost_fd, cost_df, directed, warnings)
