@@ -65,7 +65,8 @@ def run_e2sfca(params, feedback=None):
 
     # Tahap 3: perhitungan E2SFCA
     calc_res = calculate(
-        matrix_res.cost_matrix,
+        matrix_res.cost_fd,
+        matrix_res.cost_df,
         prepared.facilities.values,
         prepared.demand.values,
         params.cutoff,
@@ -86,7 +87,6 @@ def run_e2sfca(params, feedback=None):
         params.population_layer,
         prepared.demand,
         calc_res.scores,
-        calc_res.scaled_scores,
         calc_res.reachable_counts,
         output_path=params.output_path,
         protected_layers=(params.facility_layer, params.road_layer),
