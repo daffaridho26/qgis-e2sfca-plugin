@@ -8,21 +8,16 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from qgis.PyQt.QtCore import QVariant
-from qgis.PyQt.QtGui import QColor
 from qgis.core import (
     NULL,
-    QgsClassificationQuantile,
     QgsFeature,
     QgsField,
     QgsFields,
-    QgsGradientColorRamp,
-    QgsGraduatedSymbolRenderer,
     QgsMemoryProviderUtils,
     QgsPointXY,
     QgsProcessingUtils,
     QgsProject,
     QgsProviderRegistry,
-    QgsSymbol,
     QgsUnitTypes,
     QgsVectorFileWriter,
     QgsVectorLayer,
@@ -30,11 +25,9 @@ from qgis.core import (
 )
 
 POINT_ON_SURFACE = "point_on_surface"
-SCORE_FIELD = "SAI_E2SFCA"  
-SCALED_FIELD = "SAI_10000"  # SAI dikalikan dengan 10000
-COUNT_FIELD = "N_FC"
-_RESULT_FIELDS = (SCORE_FIELD, SCALED_FIELD, COUNT_FIELD)
-_STYLE_CLASSES = 5
+SCORE_FIELD = "SAI_E2SFCA"
+COUNT_FIELD = "N_REACH_FC"
+_RESULT_FIELDS = (SCORE_FIELD, COUNT_FIELD)
 RESULT_LAYER_NAME = "E2SFCA_result"
 
 _DRIVERS = {".gpkg": "GPKG", ".shp": "ESRI Shapefile"}
@@ -278,15 +271,14 @@ def _output_driver(path, protected_layers):
     return _DRIVERS[extension]
 
 
-def _build_result_layer(demand_layer, demand, scores, scaled_scores,
+def _build_result_layer(demand_layer, demand, scores,
                         reachable_counts, name, feedback):
-    """Layer perantara: atribut demand asli ditambah 3 field hasil."""
+    """Layer perantara: atribut demand asli ditambah 2 field hasil."""
     expected = (len(demand.ids),)
     scores = np.asarray(scores, dtype=np.float64)
-    scaled_scores = np.asarray(scaled_scores, dtype=np.float64)
     reachable_counts = np.asarray(reachable_counts)
 
-    for array in (scores, scaled_scores, reachable_counts):
+    for array in (scores, reachable_counts):
         if array.shape != expected:
             raise InputError(
                 "The number of results does not match the demand features.")
@@ -294,10 +286,9 @@ def _build_result_layer(demand_layer, demand, scores, scaled_scores,
             raise InputError("The calculation produced non-finite results.")
 
     result_by_id = {}
-    for fid, score, scaled, count in zip(
-            demand.ids, scores.tolist(), scaled_scores.tolist(),
-            reachable_counts.tolist()):
-        result_by_id[fid] = [float(score), float(scaled), int(count)]
+    for fid, score, count in zip(
+            demand.ids, scores.tolist(), reachable_counts.tolist()):
+        result_by_id[fid] = [float(score), int(count)]
 
     source_fields = demand_layer.fields()
     # Field hasil dari proses sebelumnya diganti agar tidak terduplikasi
@@ -308,7 +299,6 @@ def _build_result_layer(demand_layer, demand, scores, scaled_scores,
     for i in kept:
         fields.append(source_fields[i])
     fields.append(QgsField(SCORE_FIELD, QVariant.Double, "double", 24, 15))
-    fields.append(QgsField(SCALED_FIELD, QVariant.Double, "double", 24, 15))
     fields.append(QgsField(COUNT_FIELD, QVariant.Int, "integer", 10))
 
     result_layer = QgsMemoryProviderUtils.createMemoryLayer(
@@ -338,29 +328,7 @@ def _build_result_layer(demand_layer, demand, scores, scaled_scores,
     return result_layer
 
 
-def _save_default_style(layer, path):
-    """Simpan Graduated Renderer SAI_E2SFCA sebagai .qml pendamping.
-
-    Mengembalikan True jika berhasil.
-    """
-    method = QgsClassificationQuantile()
-    method.setLabelPrecision(8)  # A_i asli umumnya bernilai kecil
-
-    renderer = QgsGraduatedSymbolRenderer(SCORE_FIELD)
-    renderer.setSourceSymbol(QgsSymbol.defaultSymbol(layer.geometryType()))
-    renderer.setClassificationMethod(method)
-    renderer.updateClasses(layer, _STYLE_CLASSES)
-    if not renderer.ranges():
-        return False
-    renderer.updateColorRamp(
-        QgsGradientColorRamp(QColor("#fee8c8"), QColor("#b30000")))
-
-    layer.setRenderer(renderer)
-    _, saved = layer.saveNamedStyle(os.path.splitext(path)[0] + ".qml")
-    return saved
-
-
-def write_output(demand_layer, demand, scores, scaled_scores,
+def write_output(demand_layer, demand, scores,
                  reachable_counts, output_path="",
                  protected_layers=(), warnings=None, feedback=None):
     """Simpan hasil ke .gpkg/.shp; path kosong menjadi GeoPackage sementara.
@@ -382,7 +350,7 @@ def write_output(demand_layer, demand, scores, scaled_scores,
         name = os.path.splitext(os.path.basename(path))[0]
 
     result_layer = _build_result_layer(
-        demand_layer, demand, scores, scaled_scores,
+        demand_layer, demand, scores,
         reachable_counts, name, feedback)
     if result_layer is None or _is_canceled(feedback):
         return None
@@ -406,13 +374,6 @@ def write_output(demand_layer, demand, scores, scaled_scores,
     saved_layer = QgsVectorLayer(path, name, "ogr")
     if not saved_layer.isValid():
         raise RuntimeError("The output was written but cannot be loaded.")
-
-    if not _save_default_style(saved_layer, path):
-        warnings.append(
-            "The default graduated style could not be created or saved "
-            "(for example, when all index values are NULL)."
-        )
-
     if driver == "ESRI Shapefile":
         warnings.append(
             "Shapefile may shorten field names and limits decimal precision; "
